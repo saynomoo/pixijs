@@ -23,7 +23,10 @@ export interface BufferSourceOptions extends TextureSourceOptions<TypedArray | A
  * Without a `format`, the array type picks it: `Float32Array` gives `rgba32float`,
  * 32-bit integer arrays give `rgba32uint`, 16-bit integer arrays give `rgba16uint`, anything else `bgra8unorm`.
  * Integer formats default to `alphaMode: 'no-premultiply-alpha'`, since integer data can't be
- * premultiplied on upload; an explicit `alphaMode` still wins.
+ * premultiplied on upload. Other 2D formats default to `'premultiply-alpha-on-upload'`. For `rgba8unorm`,
+ * `bgra8unorm`, their `-srgb` forms, `rgb10a2unorm`, `rgba16float` and `rgba32float`, WebGL and WebGPU both multiply
+ * each texel's colour by its alpha as it uploads. For a data texture, pass `alphaMode: 'no-premultiply-alpha'` so the
+ * values arrive unchanged and the upload skips that pass. An explicit `alphaMode` always wins.
  *
  * Pass `depth` for a 3D texture, or `arrayLayerCount` for a 2D array. The buffer holds the slices (or layers)
  * one after another, each in row-major order, so texel `(x, y, z)` sits at index

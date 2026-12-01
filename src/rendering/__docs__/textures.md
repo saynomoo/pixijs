@@ -107,6 +107,8 @@ source.update(100, 116); // upload only those 16 texels
 
 The upload happens during the `update` call on every renderer that already holds the texture. The range applies to that call only, so if you change several parts of the buffer in a frame, track the lowest and highest changed texel yourself and call `update` once with that span. Each call has a fixed cost on top of the bytes it moves, which reaches tens of microseconds on some mobile GPUs. One span usually beats many small calls. Partial uploads assume the buffer holds exactly `width * height` texels. A 3D texture (`depth`) or 2D array (`arrayLayerCount`) always uploads whole, so call `update()` with no range.
 
+A 2D `BufferImageSource` defaults to `alphaMode: 'premultiply-alpha-on-upload'` unless its format is an integer one. For `rgba8unorm`, `bgra8unorm`, their `-srgb` forms, `rgb10a2unorm`, `rgba16float` and `rgba32float`, WebGL and WebGPU both multiply each texel's colour by its alpha as it uploads; other formats upload as they are. If the buffer holds data rather than colour, pass `alphaMode: 'no-premultiply-alpha'` so the values arrive unchanged.
+
 ### 3D and array textures (advanced)
 
 Pass `depth` to a `TextureSource` or `BufferImageSource` to make a `'3d'` texture, or `arrayLayerCount` above 1 to make a `'2d-array'` texture. A texture can't have both, and TypeScript rejects options that set both. Pass `viewDimension` only when the size doesn't decide it, such as `'cube'` for 6 layers viewed as a cube map. These textures need WebGL2 or WebGPU; WebGL1 has no 3D or array textures.

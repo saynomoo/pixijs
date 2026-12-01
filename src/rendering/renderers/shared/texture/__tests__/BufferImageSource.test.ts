@@ -2,6 +2,7 @@ import { BufferImageSource } from '../sources/BufferImageSource';
 import { Texture } from '../Texture';
 import { describeLocalOnly, getWebGLRenderer, getWebGPURenderer } from '@test-utils';
 
+import type { WebGPURenderer } from '../../../gpu/WebGPURenderer';
 import type { TextureShapeOptions, TextureSourceOptions } from '../sources/TextureSource';
 
 const WIDTH = 4;
@@ -15,16 +16,13 @@ function createSource()
     return { data, source };
 }
 
-function uploadedTexels(pixels: ArrayLike<number>, bytesPerRow = WIDTH * 4): number[]
+function uploadedTexels(pixels: ArrayLike<number>): number[]
 {
     const out: number[] = [];
 
     for (let i = 0; i < WIDTH * HEIGHT; i++)
     {
-        const x = i % WIDTH;
-        const y = Math.floor(i / WIDTH);
-
-        if (pixels[(y * bytesPerRow) + (x * 4)] === 255) out.push(i);
+        if (pixels[i * 4] === 255) out.push(i);
     }
 
     return out;
@@ -76,6 +74,101 @@ function itUploadsRanges(readBackAfterUpdate: (update: Update, bindFirst?: boole
     });
 }
 
+type ReadBack = (source: BufferImageSource, update?: Update) => Promise<number[]>;
+
+/**
+ * Registers the alpha cases shared by every backend.
+ * @param readBack - uploads the source, runs `update` against it, and returns the texture's bytes
+ */
+function itPremultiplies(readBack: ReadBack)
+{
+    it('should premultiply a default buffer as it uploads, leaving the buffer alone', async () =>
+    {
+        const { data, source } = createSource();
+
+        data.fill(128);
+
+        const pixels = await readBack(source);
+
+        expect(pixels.slice(0, 4)).toEqual([64, 64, 64, 128]);
+        expect(data.every((value) => value === 128)).toBe(true);
+    });
+
+    it('should premultiply only the texels of a partial update', async () =>
+    {
+        const { data, source } = createSource();
+        const pixels = await readBack(source, () =>
+        {
+            data.fill(128);
+            source.update(5, 11);
+        });
+
+        expect(pixels).toEqual(range(0, 16).flatMap((i) => (i >= 5 && i < 11 ? [64, 64, 64, 128] : [0, 0, 0, 0])));
+    });
+
+    it('should premultiply each row of a buffer with spare bytes at the end', async () =>
+    {
+        const source = new BufferImageSource({
+            resource: new Uint8Array([200, 100, 50, 128, 40, 80, 160, 64, 9, 9, 9, 9, 9, 9, 9, 9]),
+            width: 1,
+            height: 2,
+            format: 'rgba8unorm',
+        });
+        const pixels = await readBack(source);
+
+        expect(pixels).toEqual([100, 50, 25, 128, 10, 20, 40, 64]);
+    });
+
+    it.each(['no-premultiply-alpha', 'premultiplied-alpha'] as const)('should upload a %s buffer as it is', async (mode) =>
+    {
+        const source = new BufferImageSource({
+            resource: new Uint8Array(WIDTH * HEIGHT * 4).fill(128),
+            width: WIDTH,
+            height: HEIGHT,
+            format: 'rgba8unorm',
+            alphaMode: mode,
+        });
+        const pixels = await readBack(source);
+
+        expect(pixels.slice(0, 4)).toEqual([128, 128, 128, 128]);
+    });
+}
+
+/**
+ * Copies a 2D source's texels back from WebGPU, packed row after row.
+ * @param renderer - the renderer holding the texture
+ * @param source - the uploaded source
+ * @param texelBytes - bytes per texel of the source's format
+ */
+async function readGpuTexels(renderer: WebGPURenderer, source: BufferImageSource, texelBytes = 4): Promise<Uint8Array>
+{
+    const device = renderer.gpu.device;
+    const { pixelWidth: width, pixelHeight: height } = source;
+    const rowBytes = width * texelBytes;
+    const readBuffer = device.createBuffer({
+        size: 256 * height,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const encoder = device.createCommandEncoder();
+
+    encoder.copyTextureToBuffer(
+        { texture: renderer.texture.getGpuSource(source) },
+        { buffer: readBuffer, bytesPerRow: 256 },
+        [width, height]
+    );
+    device.queue.submit([encoder.finish()]);
+
+    await readBuffer.mapAsync(GPUMapMode.READ);
+    const rows = new Uint8Array(readBuffer.getMappedRange());
+    const texels = new Uint8Array(rowBytes * height);
+
+    for (let y = 0; y < height; y++) texels.set(rows.subarray(y * 256, (y * 256) + rowBytes), y * rowBytes);
+
+    readBuffer.destroy();
+
+    return texels;
+}
+
 describe('BufferImageSource', () =>
 {
     describe.each([1, 2] as const)('WebGL%i', (preferWebGLVersion) =>
@@ -101,6 +194,20 @@ describe('BufferImageSource', () =>
         }
 
         itUploadsRanges(readBackAfterUpdate);
+
+        itPremultiplies(async (source, update) =>
+        {
+            const renderer = await getWebGLRenderer({ preferWebGLVersion });
+
+            renderer.texture.initSource(source);
+            update?.(source);
+
+            const { pixels } = renderer.texture.getPixels(new Texture({ source }));
+
+            renderer.destroy();
+
+            return Array.from(pixels);
+        });
     });
 
     describeLocalOnly('WebGPU', () =>
@@ -108,7 +215,6 @@ describe('BufferImageSource', () =>
         async function readBackAfterUpdate(update: Update, bindFirst = true): Promise<number[]>
         {
             const renderer = await getWebGPURenderer();
-            const device = renderer.gpu.device;
             const { data, source } = createSource();
 
             if (bindFirst) renderer.texture.initSource(source);
@@ -116,27 +222,89 @@ describe('BufferImageSource', () =>
             data.fill(255);
             update(source);
 
-            const gpuTexture = renderer.texture.initSource(source);
+            renderer.texture.initSource(source);
 
-            const readBuffer = device.createBuffer({
-                size: 256 * HEIGHT,
-                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-            });
-            const encoder = device.createCommandEncoder();
+            const pixels = await readGpuTexels(renderer, source);
 
-            encoder.copyTextureToBuffer({ texture: gpuTexture }, { buffer: readBuffer, bytesPerRow: 256 }, [WIDTH, HEIGHT]);
-            device.queue.submit([encoder.finish()]);
-
-            await readBuffer.mapAsync(GPUMapMode.READ);
-            const pixels = new Uint8Array(readBuffer.getMappedRange().slice(0));
-
-            readBuffer.destroy();
             renderer.destroy();
 
-            return uploadedTexels(pixels, 256);
+            return uploadedTexels(pixels);
         }
 
         itUploadsRanges(readBackAfterUpdate);
+
+        itPremultiplies(async (source, update) =>
+        {
+            const renderer = await getWebGPURenderer();
+
+            renderer.texture.initSource(source);
+            update?.(source);
+
+            const pixels = await readGpuTexels(renderer, source);
+
+            renderer.destroy();
+
+            return Array.from(pixels);
+        });
+
+        it('should premultiply the other formats to the values WebGL stores', async () =>
+        {
+            const renderer = await getWebGPURenderer();
+            // halves of 0.1, 0.2 and 0.55 at alpha 0.7, whose products WebGL truncates rather than rounds
+            const half = new BufferImageSource({
+                resource: new Uint16Array([0x2e66, 0x3266, 0x3866, 0x399a]), width: 1, height: 1, format: 'rgba16float',
+            });
+            // 75, 600 and 1023 at alpha 1/3 give 24, 199 and 341 through WebGL's float32 steps, not 25, 200 and 341
+            const packed = new BufferImageSource({
+                resource: new Uint32Array([0x7ff9604b]), width: 1, height: 1, format: 'rgb10a2unorm',
+            });
+            // float texels in a byte view at an offset that a Float32Array can't start at
+            const bytes = new Uint8Array(17);
+
+            bytes.set(new Uint8Array(new Float32Array([0.5, 1, 2, 0.5]).buffer), 1);
+
+            const float = new BufferImageSource({
+                resource: bytes.subarray(1), width: 1, height: 1, format: 'rgba32float',
+            });
+            const bare = new BufferImageSource({
+                resource: new Uint8Array([200, 100, 50, 128]).buffer, width: 1, height: 1, format: 'rgba8unorm',
+            });
+
+            for (const source of [half, packed, float, bare]) renderer.texture.initSource(source);
+
+            expect(Array.from(new Uint16Array((await readGpuTexels(renderer, half, 8)).buffer)))
+                .toEqual([0x2c7a, 0x307a, 0x3628, 0x399a]);
+            expect(Array.from(new Uint32Array((await readGpuTexels(renderer, packed)).buffer))).toEqual([0x55531c18]);
+            expect(Array.from(new Float32Array((await readGpuTexels(renderer, float, 16)).buffer)))
+                .toEqual([0.25, 0.5, 1, 0.5]);
+            expect(Array.from(await readGpuTexels(renderer, bare))).toEqual([100, 50, 25, 128]);
+
+            renderer.destroy();
+        });
+
+        const singleLayerShapes: (TextureShapeOptions & TextureSourceOptions)[] = [
+            { depth: 1 },
+            { viewDimension: '2d-array', arrayLayerCount: 1 },
+        ];
+
+        it.each(singleLayerShapes)(
+            'should upload a one-slice or one-layer %j texture as it is, as WebGL does',
+            async (shape) =>
+            {
+                const renderer = await getWebGPURenderer();
+                const source = new BufferImageSource({
+                    resource: new Uint8Array([128, 128, 128, 128]), width: 1, height: 1, format: 'rgba8unorm', ...shape,
+                });
+
+                renderer.texture.initSource(source);
+
+                const pixels = await readGpuTexels(renderer, source);
+
+                expect(Array.from(pixels)).toEqual([128, 128, 128, 128]);
+
+                renderer.destroy();
+            },
+        );
     });
 });
 
